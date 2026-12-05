@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>澳門視障語音導航原型（真實路況模擬）</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", sans-serif; }
+  #panel { position: fixed; top: 10px; left: 10px; z-index: 999; background: rgba(255,255,255,.96);
+    border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.25); padding: 12px 14px; width: 340px; font-size: 14px; }
+  #panel h3 { margin: 0 0 6px; font-size: 16px; }
+  #mode { font-size: 12px; color: #666; margin-bottom: 8px; line-height: 1.5; }
+  #panel button { margin: 4px 4px 4px 0; padding: 6px 10px; border: none; border-radius: 4px;
+    background: #1973ba; color: #fff; cursor: pointer; font-size: 13px; }
+  #panel button:disabled { background: #999; }
+  #panel button.speed { background: #666; padding: 4px 8px; }
+  #panel button.speed.on { background: #0a7d00; }
+  #status { margin-top: 8px; color: #b00; font-weight: bold; line-height: 1.5; font-size: 13px; }
+  #log { margin-top: 6px; max-height: 160px; overflow-y: auto; font-size: 12px; color: #555;
+    border-top: 1px solid #ddd; padding-top: 4px; white-space: pre-wrap; }
+  #map { width: 100%; height: 100%; }
+  #err { position: fixed; bottom: 12px; right: 12px; max-width: 520px; background: #ffecec; color: #900;
+    border: 1px solid #e00; border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; z-index: 1000; }
+  .evt { width: 24px; height: 24px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: bold;
+    display: flex; align-items: center; justify-content: center; border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,.45); }
+  .legend { margin-top: 6px; font-size: 11px; color: #666; line-height: 1.6; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h3>澳門視障語音導航原型</h3>
+  <div id="mode">地圖：Esri 街道／衛星切換｜行人路網：Valhalla｜路況要素：OpenStreetMap 實測數據</div>
+  <button id="btnInit">① 加載澳門地圖並算路</button>
+  <button id="btnSim" disabled>② 模擬行走</button>
+  <button id="btnReal" disabled>③ 真實定位</button>
+  <button id="btnStop" disabled>停止</button>
+  <div style="margin-top:6px;font-size:12px;color:#666">步行速度：
+    <button class="speed" data-m="1">1×</button>
+    <button class="speed" data-m="2">2×</button>
+    <button class="speed on" data-m="4">4×</button>
+  </div>
+  <div class="legend">
+    <span class="dot" style="background:#ff8c00"></span>台階　
+    <span class="dot" style="background:#0a7d00"></span>巴士站　
+    <span class="dot" style="background:#e60012"></span>路口　
+    <span class="dot" style="background:#8e44ad"></span>模擬障礙
+  </div>
+  <div id="status">狀態：未初始化</div>
+  <div id="log"></div>
+</div>
+<div id="map"></div>
+<div id="err"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+/* ================= 配置 ================= */
+const START = [22.19755, 113.54040];   // 大三巴牌坊
+const END   = [22.19370, 113.53970];   // 議事亭前地
+
+/* 真實路況要素：預先從 OpenStreetMap（Overpass API）抓取，2026-12-03
+   半徑 400 公尺內共 102 個 OSM 要素，其中 3 個落在本路線上 */
+const REAL_EVENTS = [
+  { kind: 'steps',    name: '日頭圍（大三巴太陽里）台階', lat: 22.19740, lng: 113.54005, r: 25,
+    text: '前方約15米有台階，請放慢腳步，注意腳下。' },
+  { kind: 'steps',    name: '大關斜巷台階',               lat: 22.19672, lng: 113.54039, r: 20,
+    text: '前方約12米進入大關斜巷，有連續台階，請扶好扶手。' },
+  { kind: 'bus_stop', name: '營地大街巴士站',             lat: 22.19514, lng: 113.53994, r: 25,
+    text: '前方約10米為營地大街巴士站，請留意上落客，注意安全。' }
+];
+
+/* 模擬障礙：OSM 未標註（澳門盲道被佔用缺乏公開數據），故以模擬事件演示 */
+const SIM_EVENTS = [
+  { kind: 'obstacle', t: 0.42, name: '模擬：盲道被雜物佔用', r: 15,
+    text: '前方約10米有雜物佔用盲道，請向左側繞行。' }
+];
+
+const STYLE = {
+  steps:    { color: '#ff8c00', label: '台階' },
+  bus_stop: { color: '#0a7d00', label: '巴士站' },
+  junction: { color: '#e60012', label: '路口' },
+  obstacle: { color: '#8e44ad', label: '障礙' }
+};
+
+let map = null, routeLine = null, marker = null, baseLayers = null;
+let routePath = [], events = [], spoken = new Set();
+let simTimer = null, watchId = null, t0 = 0, speedMul = 4;
+
+const $ = id => document.getElementById(id);
+const elapsed = () => ((performance.now() - t0) / 1000).toFixed(1);
+function setStatus(s) { $('status').textContent = '狀態：' + s; }
+function log(s) { $('log').textContent += '[' + elapsed() + 's] ' + s + '\n'; $('log').scrollTop = 1e9; }
+function showErr(s) { $('err').style.display = 'block'; $('err').textContent = '⚠ ' + s; log('錯誤：' + s); }
+window.onerror = (m, src, l, c) => showErr(m + ' @' + l + ':' + c);
+
+/* ================= 距離 ================= */
+function distMeters(a, b) {
+  const R = 6371000, dLat = (b[0]-a[0])*Math.PI/180, dLng = (b[1]-a[1])*Math.PI/180;
+  const s = Math.sin(dLat/2)**2 + Math.cos(a[0]*Math.PI/180)*Math.cos(b[0]*Math.PI/180)*Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+
+/* ================= 路線加密 ================= */
+function densify(path, maxStep = 2) {
+  if (!path || path.length < 2) return path || [];
+  const out = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i-1], b = path[i];
+    const n = Math.max(1, Math.ceil(distMeters(a, b) / maxStep));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      out.push([a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t]);
+    }
+  }
+  return out;
+}
+
+/* ================= polyline6 解碼 ================= */
+function decodePolyline6(str) {
+  let i = 0, lat = 0, lng = 0; const out = [];
+  while (i < str.length) {
+    let sh = 0, res = 0, b;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lat += (res & 1) ? ~(res >> 1) : (res >> 1);
+    sh = 0; res = 0;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lng += (res & 1) ? ~(res >> 1) : (res >> 1);
+    out.push([lat / 1e6, lng / 1e6]);
+  }
+  return out;
+}
+
+/* ================= TTS ================= */
+function speak(text) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 0.9;
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.startsWith('zh'));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) { log('TTS 失敗：' + e); }
+  log('▶ 播報：' + text);
+}
+
+/* ================= 事件觸發 ================= */
+function checkEvents(pos) {
+  let nearest = Infinity, nextName = '—';
+  events.forEach(ev => {
+    const d = distMeters(pos, ev.pos);
+    if (d < nearest) { nearest = d; nextName = ev.label; }
+    if (!spoken.has(ev.key) && d <= ev.r) { spoken.add(ev.key); speak(ev.text); }
+  });
+  return { d: nearest, name: nextName };
+}
+
+/* ================= 初始化 ================= */
+function initMap() {
+  t0 = performance.now();
+  setStatus('加載地圖與算路…');
+  log('開始（澳門 大三巴 → 議事亭前地）');
+
+  map = L.map('map', { zoomControl: true }).setView([22.1955, 113.5400], 18);
+  const street = L.tileLayer(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 19, attribution: '&copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors' });
+  const satellite = L.tileLayer(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 19, attribution: '&copy; Esri, Maxar, Earthstar Geographics' });
+  const osm = L.tileLayer(
+    'https://a.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png',
+    { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors, OSM France' });
+  street.addTo(map);
+  L.control.layers({ '街道圖': street, '衛星影像': satellite, 'OSM 標準圖': osm }).addTo(map);
+
+  L.circleMarker(START, { radius: 7, color: '#0a7d00', fillColor: '#0a7d00', fillOpacity: .9 })
+    .addTo(map).bindTooltip('起點：大三巴牌坊');
+  L.circleMarker(END, { radius: 7, color: '#1973ba', fillColor: '#1973ba', fillOpacity: .9 })
+    .addTo(map).bindTooltip('終點：議事亭前地');
+  log('地圖就緒（街道／衛星／OSM 可切換）');
+
+  planRoute();
+}
+
+async function planRoute() {
+  try {
+    log('請求 Valhalla 行人路線…');
+    const r = await fetch('https://valhalla1.openstreetmap.de/route', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locations: [{ lat: START[0], lon: START[1] }, { lat: END[0], lon: END[1] }],
+        costing: 'pedestrian', units: 'kilometers'
+      })
+    });
+    const j = await r.json();
+    if (!j.trip || !j.trip.legs || !j.trip.legs[0].shape) throw new Error('無返回路線');
+    routePath = densify(decodePolyline6(j.trip.legs[0].shape), 2);
+    log('算路成功：' + Math.round(j.trip.summary.length * 1000) + ' 米，步行約 ' +
+        Math.round(j.trip.summary.time / 60) + ' 分鐘');
+  } catch (e) {
+    log('Valhalla 失敗（' + e.message + '），改用直線兜底');
+    routePath = [];
+    for (let i = 0; i <= 60; i++) {
+      const t = i / 60;
+      routePath.push([START[0] + (END[0]-START[0])*t, START[1] + (END[1]-START[1])*t]);
+    }
+    routePath = densify(routePath, 2);
+  }
+
+  routeLine = L.polyline(routePath, { color: '#1973ba', weight: 6 }).addTo(map);
+  map.fitBounds(routeLine.getBounds(), { padding: [40, 40] });
+
+  buildEvents();
+  $('btnSim').disabled = false; $('btnReal').disabled = false;
+  const len = routePath.reduce((s, p, i) => i ? s + distMeters(routePath[i-1], p) : 0, 0);
+  setStatus('就緒：路線約 ' + Math.round(len) + ' 米，標註 ' + events.length + ' 個路況要素，可點 ②');
+  log('路況要素：' + events.map(e => e.label).join('、'));
+}
+
+/* ================= 生成路況事件（真實 + 轉彎點 + 模擬） ================= */
+function buildEvents() {
+  events = [];
+
+  REAL_EVENTS.forEach((def, i) => {
+    const st = STYLE[def.kind];
+    events.push({ key: 'real' + i, label: st.label, pos: [def.lat, def.lng],
+      r: def.r, text: def.text, color: st.color, real: true });
+  });
+
+  // 由真實路線幾何推導「路口」：找轉折角最大的點（距起點 40 米以上）
+  const idx = findSharpestTurn();
+  if (idx > 0) {
+    const st = STYLE.junction;
+    events.push({ key: 'junction', label: st.label, pos: routePath[idx], r: 20,
+      text: '前方約20米到達路口，請減速，準備向右轉。', color: st.color, real: true });
+  }
+
+  SIM_EVENTS.forEach((def, i) => {
+    const st = STYLE[def.kind];
+    const p = routePath[Math.min(routePath.length - 1, Math.floor(routePath.length * def.t))];
+    events.push({ key: 'sim' + i, label: st.label, pos: p, r: def.r,
+      text: def.text, color: st.color, real: false });
+  });
+
+  events.forEach(ev => {
+    const icon = L.divIcon({ className: '', iconSize: [24, 24], iconAnchor: [12, 12],
+      html: `<div class="evt" style="background:${ev.color}">${ev.label.slice(0,1)}</div>` });
+    L.marker(ev.pos, { icon }).addTo(map)
+      .bindTooltip((ev.real ? '【真實數據】' : '【模擬】') + ev.label + '：' + ev.text, { direction: 'top' });
+    L.circle(ev.pos, { radius: ev.r, color: ev.color, weight: 2, fillColor: ev.color, fillOpacity: 0.12 }).addTo(map);
+  });
+}
+
+function findSharpestTurn() {
+  let total = 0;
+  for (let i = 1; i < routePath.length; i++) total += distMeters(routePath[i-1], routePath[i]);
+  let best = -1, bestAngle = 0, acc = 0;
+  for (let i = 1; i < routePath.length - 1; i++) {
+    acc += distMeters(routePath[i-1], routePath[i]);
+    if (acc < 40 || acc > 0.92 * total) continue;
+    const a1 = Math.atan2(routePath[i][0]-routePath[i-1][0], routePath[i][1]-routePath[i-1][1]);
+    const a2 = Math.atan2(routePath[i+1][0]-routePath[i][0], routePath[i+1][1]-routePath[i][1]);
+    let d = Math.abs(a2 - a1); if (d > Math.PI) d = 2*Math.PI - d;
+    if (d > bestAngle) { bestAngle = d; best = i; }
+  }
+  return best;
+}
+
+/* ================= 模擬行走 ================= */
+function startSim() {
+  if (!routePath.length) return;
+  stopAll(); spoken.clear();
+  marker = L.circleMarker(routePath[0], { radius: 8, color: '#fff', weight: 2,
+    fillColor: '#e60012', fillOpacity: 1 }).addTo(map);
+  let idx = 0;
+  setStatus('模擬行走中…'); log('開始模擬行走（' + speedMul + '× 速度）');
+  simTimer = setInterval(() => {
+    idx += (1.4 * speedMul * 0.2) / 2;
+    if (idx >= routePath.length - 1) {
+      stopSim(); speak('已到達目的地，導航結束。'); setStatus('到達目的地'); return;
+    }
+    const p = routePath[Math.floor(idx)];
+    marker.setLatLng(p);
+    map.panTo(p, { animate: true, duration: .2 });
+    const near = checkEvents(p);
+    setStatus('步行中｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, 200);
+  $('btnStop').disabled = false;
+}
+function stopSim() { if (simTimer) { clearInterval(simTimer); simTimer = null; } }
+
+/* ================= 真實定位 ================= */
+function startReal() {
+  stopAll(); spoken.clear();
+  if (!navigator.geolocation) { showErr('瀏覽器不支援定位'); return; }
+  marker = L.circleMarker([22.1955, 113.5400], { radius: 8, color: '#fff', weight: 2,
+    fillColor: '#0a7d00', fillOpacity: 1 }).addTo(map);
+  setStatus('等待定位…（需 https 或 localhost）');
+  watchId = navigator.geolocation.watchPosition(pos => {
+    const p = [pos.coords.latitude, pos.coords.longitude];
+    marker.setLatLng(p); map.panTo(p);
+    const near = checkEvents(p);
+    setStatus('精度 ±' + Math.round(pos.coords.accuracy) + ' 米｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, err => showErr('定位失敗：' + err.message),
+     { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 });
+  $('btnStop').disabled = false;
+}
+
+function stopAll() {
+  stopSim();
+  if (watchId) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  $('btnStop').disabled = true;
+}
+
+/* ================= 綁定 ================= */
+$('btnInit').onclick = initMap;
+$('btnSim').onclick = startSim;
+$('btnReal').onclick = startReal;
+$('btnStop').onclick = stopAll;
+document.querySelectorAll('button.speed').forEach(b => {
+  b.onclick = () => {
+    speedMul = Number(b.dataset.m);
+    document.querySelectorAll('button.speed').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+  };
+});
+
+/* ===== 自動演示模式（供截圖/錄屏用）：demo_macau.html?auto=1 或 ?auto=2 ===== */
+const AUTO_SCREENSHOT = new URLSearchParams(location.search).get('auto');
+if (AUTO_SCREENSHOT) {
+  setTimeout(initMap, 300);
+  if (AUTO_SCREENSHOT === '2') {
+    const iv = setInterval(() => {
+      if (routePath && routePath.length > 10) { clearInterval(iv); startSim(); }
+    }, 600);
+  }
+}
+</script>
+</body>
+</html>
