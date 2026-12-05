@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>澳門視障語音導航（矢量地圖 3D 版）</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.css"
+      onerror="this.onerror=null;this.href='https://unpkg.com/maplibre-gl@5.0.1/dist/maplibre-gl.css';"/>
 <style>
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", sans-serif; }
   #map { position: absolute; inset: 0; }
@@ -58,7 +59,6 @@
   <div id="log"></div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.js"></script>
 <script>
 /* ================= 配置 ================= */
 const START = [113.54040, 22.19755];   // 大三巴牌坊 [lng, lat]
@@ -151,11 +151,57 @@ function checkEvents(pos) {   // pos = [lng, lat]
   return { d: nearest, name: nextName };
 }
 
+/* ================= 備用底圖（矢量底圖失敗時切換） ================= */
+const RASTER_FALLBACK_STYLE = {
+  version: 8,
+  sources: {
+    esri: {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256, maxzoom: 19,
+      attribution: '&copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors'
+    }
+  },
+  layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#eef1f5' } },
+    { id: 'esri', type: 'raster', source: 'esri' }
+  ]
+};
+
 /* ================= 初始化 ================= */
 function initMap() {
   t0 = performance.now();
   setStatus('加載 3D 矢量地圖…');
   log('開始（澳門 大三巴 → 議事亭前地）');
+
+  if (!window.maplibregl) {
+    showErr('地圖引擎未載入完成：請等幾秒，或改用「澳門 衛星影像版」');
+    return;
+  }
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl');
+    if (!gl) {
+      showErr('此瀏覽器不支援 WebGL（3D 地圖必需），請改用「澳門 衛星影像版」');
+      return;
+    }
+  } catch (e) {
+    showErr('WebGL 檢測失敗，請改用「澳門 衛星影像版」');
+    return;
+  }
+
+  let loadFired = false, fallbackUsed = false;
+
+  function useRasterFallback(reason) {
+    if (fallbackUsed) return;
+    fallbackUsed = true;
+    log('底圖載入異常（' + reason + '），切換備用柵格底圖…');
+    try { map.setStyle(RASTER_FALLBACK_STYLE); } catch (e) { showErr('備用底圖切換失敗'); return; }
+    map.once('styledata', () => {
+      setStatus('已使用備用底圖');
+      if (!routeReady && !loadFired) { try { planRoute(); } catch (e) {} }
+    });
+  }
 
   map = new maplibregl.Map({
     container: 'map',
@@ -170,13 +216,21 @@ function initMap() {
   map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
 
   map.on('load', () => {
+    loadFired = true;
     log('矢量地圖就緒（OpenFreeMap Liberty）');
-    planRoute();
+    if (!routeReady) planRoute();
   });
+
   map.on('error', e => {
     const msg = (e && e.error && e.error.message) || '地圖資源加載失敗';
     log('地圖事件：' + msg);
+    if (/style|sprite|glyph|tile|fetch|Failed/i.test(msg)) useRasterFallback(msg);
   });
+
+  // 12 秒仍未載入完成 → 強制切換備用底圖
+  setTimeout(() => {
+    if (!loadFired && !routeReady) useRasterFallback('載入超時');
+  }, 12000);
 }
 
 /* ================= 算路 ================= */
@@ -355,6 +409,41 @@ document.querySelectorAll('button.style').forEach(b => {
     map.once('styledata', () => { log('底圖風格切換：' + b.dataset.s); drawRoute(); });
   };
 });
+/* ================= 動態載入地圖引擎（多 CDN 備援） ================= */
+(function () {
+  const urls = [
+    'https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.js',
+    'https://unpkg.com/maplibre-gl@5.0.1/dist/maplibre-gl.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/5.0.1/maplibre-gl.min.js'
+  ];
+  function tryLoad(i) {
+    if (i >= urls.length) {
+      showErr('地圖引擎三個 CDN 都載入失敗，請改用「澳門 衛星影像版」');
+      setStatus('地圖引擎不可用');
+      $('btnInit').disabled = false;
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = urls[i];
+    s.onload = function () {
+      if (window.maplibregl) {
+        log('地圖引擎就緒（CDN ' + (i + 1) + '）');
+        setStatus('就緒，可點 ①');
+        $('btnInit').disabled = false;
+      } else {
+        tryLoad(i + 1);
+      }
+    };
+    s.onerror = function () {
+      log('CDN ' + (i + 1) + ' 失敗，換下一個…');
+      tryLoad(i + 1);
+    };
+    document.head.appendChild(s);
+  }
+  $('btnInit').disabled = true;
+  setStatus('正在載入地圖引擎（3D 版）…');
+  tryLoad(0);
+})();
 </script>
 </body>
 </html>
