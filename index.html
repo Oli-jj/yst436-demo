@@ -37,18 +37,21 @@
       <span class="t-title">澳門 衛星影像版</span><span class="t-sub">街道／衛星可切換</span></button>
     <button class="tab" onclick="show(2)">
       <span class="t-title">珠海 高德地圖版</span><span class="t-sub">拱北口岸 → 迎賓南路</span></button>
+    <button class="tab" onclick="show(3)">
+      <span class="t-title">輸入目的地導航</span><span class="t-sub">搜尋地點→自動算路→語音轉向</span></button>
   </div>
-  <iframe id="frame" src="demo_maplibre.html?v=4"
+  <iframe id="frame" src="demo_maplibre.html?v=5"
           allow="geolocation; fullscreen; vibrate; autoplay" allowfullscreen></iframe>
   <div id="foot">打不開或卡住？直接用單頁：
-    <a href="demo_maplibre.html?v=4">3D 版</a>｜
-    <a href="demo_macau.html?v=4">衛星影像版</a>｜
-    <a href="demo.html?v=4">珠海高德版</a>
+    <a href="demo_maplibre.html?v=5">3D 版</a>｜
+    <a href="demo_macau.html?v=5">衛星影像版</a>｜
+    <a href="demo.html?v=5">珠海高德版</a>｜
+    <a href="demo_nav.html?v=5">輸入目的地導航</a>
   </div>
 </div>
 <script>
-  var VER = '?v=4';
-  var FILES = ['demo_maplibre.html', 'demo_macau.html', 'demo.html'];
+  var VER = '?v=5';
+  var FILES = ['demo_maplibre.html', 'demo_macau.html', 'demo.html', 'demo_nav.html'];
 
   function show(idx) {
     if (idx < 0 || idx >= FILES.length) idx = 0;

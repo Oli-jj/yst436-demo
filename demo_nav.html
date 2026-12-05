@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>澳門視障語音導航｜輸入目的地自動導航</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+      onerror="this.onerror=null;this.href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';"/>
+<style>
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #panel { position: fixed; top: 10px; left: 10px; z-index: 999; background: rgba(255,255,255,.97);
+    border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.25); padding: 12px 14px;
+    width: 350px; font-size: 14px; max-height: calc(100% - 20px); overflow-y: auto; }
+  #panel h3 { margin: 0 0 6px; font-size: 16px; }
+  #mode { font-size: 11.5px; color: #666; margin-bottom: 8px; line-height: 1.5; }
+  #panel button { margin: 3px 4px 3px 0; padding: 7px 10px; border: none; border-radius: 4px;
+    background: #1973ba; color: #fff; cursor: pointer; font-size: 13px; }
+  #panel button:disabled { background: #999; }
+  #panel button.sec { background: #5a6b7c; }
+  #panel button.on { background: #0a7d00; }
+  .row { margin: 6px 0; font-size: 12.5px; color: #444; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 8px 10px; font-size: 14px;
+    border: 1px solid #c3ccd6; border-radius: 6px; margin: 4px 0; font-family: inherit; }
+  #results { margin: 4px 0; }
+  #results div { padding: 7px 8px; font-size: 12.5px; border-bottom: 1px solid #eef1f5;
+    cursor: pointer; line-height: 1.35; }
+  #results div:hover { background: #eaf2fb; }
+  #status { margin-top: 8px; color: #b00; font-weight: bold; line-height: 1.5; font-size: 13px; }
+  #turn { margin-top: 4px; font-size: 13px; color: #0a5; line-height: 1.45; font-weight: 600; }
+  #log { margin-top: 6px; max-height: 110px; overflow-y: auto; font-size: 11.5px; color: #555;
+    border-top: 1px solid #ddd; padding-top: 4px; white-space: pre-wrap; }
+  #err { position: fixed; bottom: 12px; right: 12px; max-width: 520px; background: #ffecec; color: #900;
+    border: 1px solid #e00; border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; z-index: 1000; }
+  .walker { width: 18px; height: 18px; border-radius: 50%; background: #e60012; border: 3px solid #fff;
+    box-shadow: 0 0 8px rgba(0,0,0,.55); }
+  #btnCollapse { position: absolute; top: 8px; right: 10px; display: none; background: #e4e9ef;
+    color: #12304d; border: none; border-radius: 6px; padding: 5px 9px; font-size: 12px;
+    cursor: pointer; font-weight: 600; }
+  #toggleFab { position: fixed; left: 10px; top: 10px; z-index: 1001; display: none;
+    background: #12304d; color: #fff; border: none; border-radius: 8px; padding: 9px 13px;
+    font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+  @media (max-width: 700px) {
+    #panel { top: auto !important; bottom: 0 !important; left: 0 !important; right: 0 !important;
+      width: auto !important; max-height: 48vh; border-radius: 14px 14px 0 0;
+      padding: 12px 14px 14px; box-shadow: 0 -2px 12px rgba(0,0,0,.25); }
+    #panel h3 { font-size: 15px; padding-right: 76px; }
+    #panel button { padding: 9px 11px; }
+    #btnCollapse { display: block; }
+    #log { max-height: 60px; }
+    #err { top: 8px; left: 8px; right: 8px; bottom: auto; max-width: none; }
+    .walker { width: 16px; height: 16px; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<button id="toggleFab">☰ 面板</button>
+<div id="panel">
+  <button id="btnCollapse">收起 ▾</button>
+  <h3>視障語音導航（目的地）</h3>
+  <div id="mode">地圖：Esri｜路網與算路：Valhalla 行人｜地名搜尋：OpenStreetMap Nominatim</div>
+
+  <div class="row">起點：<b id="startTxt">預設 大三巴牌坊</b>
+    <button class="sec" id="btnMyLoc">用我的位置</button>
+  </div>
+
+  <div class="row">目的地（可輸入名稱）：</div>
+  <input type="text" id="destInput" placeholder="例：議事亭前地 / 媽閣廟 / 關閘" autocomplete="off">
+  <div>
+    <button id="btnSearch">搜尋地點</button>
+    <button class="sec" id="btnRoute" disabled>① 計算路線</button>
+    <button class="sec" id="btnNav" disabled>② 開始導航</button>
+    <button class="sec" id="btnSim" disabled>③ 模擬行走</button>
+    <button class="sec" id="btnStop" disabled>停止</button>
+  </div>
+  <div id="results"></div>
+
+  <div id="status">狀態：請先輸入或選擇目的地</div>
+  <div id="turn">下一步：—</div>
+  <div id="log"></div>
+</div>
+<div id="err"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+        onerror="this.onerror=null;this.src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';"></script>
+<script>
+/* ================= 配置 ================= */
+const HOME = { lat: 22.19755, lng: 113.54040, name: '大三巴牌坊' };   // 預設起點
+const QUICK = [
+  { name: '議事亭前地',       lat: 22.19370, lng: 113.53970 },
+  { name: '媽閣廟',           lat: 22.18720, lng: 113.53090 },
+  { name: '關閘口岸',         lat: 22.21380, lng: 113.54880 },
+  { name: '塔石廣場',         lat: 22.19310, lng: 113.54530 },
+  { name: '新馬路（金碧文娛）', lat: 22.19060, lng: 113.53930 }
+];
+const ITER_FENCE = 40;      // 偏離路線多少米觸發重新算路
+const TURN_AHEAD = 35;      // 距轉向點多少米播報
+
+let map = null, routeLine = null, startMarker = null, destMarker = null, walker = null;
+let routeShape = [];        // 原始路線點（未加密）[lat,lng]
+let routeDense = [];        // 加密後路線（畫線/模擬用）
+let maneuvers = [];         // [{idx, lat, lng, instruction, dist}]
+let turnFired = {};         // 已播報的轉向
+let dest = null;            // {lat,lng,name}
+let start = { lat: HOME.lat, lng: HOME.lng, name: HOME.name };
+let destName = '';
+let navWatch = null, simTimer = null, spokenArrive = false;
+let lastFix = null;         // 最近一次 GPS
+
+const $ = id => document.getElementById(id);
+function log(s) { $('log').textContent += s + '\n'; $('log').scrollTop = 1e9; }
+function setStatus(s) { $('status').textContent = '狀態：' + s; }
+function showErr(s) { $('err').style.display = 'block'; $('err').textContent = '⚠ ' + s; log('錯誤：' + s); }
+window.onerror = function (m, s, l, c) { showErr(m + ' @' + l + ':' + c); };
+
+/* ================= 轉向指令中文化 ================= */
+const TURN_ZH = {
+  1: '出發', 2: '出發', 3: '出發',
+  4: '到達目的地', 5: '到達目的地', 6: '到達目的地',
+  7: '繼續沿', 8: '繼續直行', 9: '稍向右', 10: '右轉', 11: '急右轉',
+  12: '迴轉', 13: '迴轉', 14: '急左轉', 15: '左轉', 16: '稍向左',
+  17: '沿匝道直行', 18: '靠右進入匝道', 19: '靠左進入匝道',
+  20: '靠右駛出', 21: '靠左駛出', 22: '靠直行', 23: '靠右行', 24: '靠左行',
+  25: '匯入車道', 26: '進入迴旋處', 27: '離開迴旋處',
+  37: '乘電梯', 38: '離開電梯', 39: '進入台階', 40: '前方有台階，請注意腳下'
+};
+
+function streetName(instruction) {
+  const m = (instruction || '').match(/(?:onto|on|to take|to stay on|to continue on)\s+(.+?)\.?$/i);
+  return m ? m[1].replace(/\.$/, '').trim() : '';
+}
+
+function zhInstruction(m) {
+  const t = m.type;
+  if (t === 4 || t === 5 || t === 6) return '到達目的地';
+  if (t === 40) return '前方有台階，請注意腳下';
+  if (t === 26) return '進入迴旋處';
+  if (t === 27) return '離開迴旋處，請留意出口';
+  const verb = TURN_ZH[t] || '繼續前行';
+  const st = streetName(m.instruction || '');
+  return verb + (st ? '，進入 ' + st : '');
+}
+
+/* ================= 距離 ================= */
+function distM(a, b) {
+  const R = 6371000, dLat = (b.lat - a.lat) * Math.PI / 180, dLng = (b.lng - a.lng) * Math.PI / 180;
+  const s = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+
+/* ================= 語音 ================= */
+function speak(text) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 0.95;
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.startsWith('zh'));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) { log('TTS 失敗：' + e); }
+  log('▶ ' + text);
+}
+
+/* ================= 地圖 ================= */
+function initMap() {
+  map = L.map('map', { zoomControl: true }).setView([HOME.lat, HOME.lng], 16);
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 19, attribution: '&copy; Esri, OpenStreetMap contributors' }).addTo(map);
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 19, attribution: '&copy; Esri, Maxar' });
+  L.control.layers({
+    '街道圖': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 19, attribution: '&copy; Esri' }),
+    '衛星影像': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 19, attribution: '&copy; Esri, Maxar' })
+  }).addTo(map);
+  startMarker = L.circleMarker([start.lat, start.lng], { radius: 7, color: '#0a7d00',
+    fillColor: '#0a7d00', fillOpacity: .9 }).addTo(map).bindTooltip('起點：' + start.name);
+  log('地圖就緒');
+  setStatus('輸入目的地，或點下列快捷地點');
+  renderQuick();
+}
+
+function renderQuick() {
+  let html = '<div style="font-size:12px;color:#666;margin-top:6px">快捷目的地：</div>';
+  QUICK.forEach((q, i) => {
+    html += '<div onclick="pickQuick(' + i + ')">📍 ' + q.name + '</div>';
+  });
+  $('results').innerHTML = html;
+}
+
+function pickQuick(i) {
+  const q = QUICK[i];
+  dest = { lat: q.lat, lng: q.lng };
+  destName = q.name;
+  $('destInput').value = q.name;
+  $('results').innerHTML = '<div style="color:#0a5">已選擇：' + q.name + '</div>';
+  $('btnRoute').disabled = false;
+  setStatus('目的地：' + q.name + '，可點「① 計算路線」');
+}
+
+/* ================= 地名搜尋（Nominatim） ================= */
+async function searchPlace() {
+  const q = $('destInput').value.trim();
+  if (!q) { showErr('請先輸入地名'); return; }
+  setStatus('搜尋「' + q + '」中…');
+  $('results').innerHTML = '<div>搜尋中…</div>';
+  try {
+    const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=6&accept-language=zh,pt,en'
+      + '&q=' + encodeURIComponent(q);
+    const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
+    const list = await r.json();
+    if (!list || !list.length) {
+      $('results').innerHTML = '<div>找不到「' + q + '」，可改用快捷目的地或換個寫法（例：Senado Square）</div>';
+      setStatus('找不到該地點'); return;
+    }
+    $('results').innerHTML = list.map((x, i) => {
+      const nm = (x.display_name || '').split(',').slice(0, 3).join(',');
+      return '<div onclick="pickResult(' + i + ')" data-lat="' + x.lat + '" data-lng="' + x.lon + '">📍 ' + nm + '</div>';
+    }).join('');
+    window.__RESULTS = list;
+    setStatus('找到 ' + list.length + ' 個結果，點選一個');
+  } catch (e) {
+    showErr('搜尋失敗：' + e.message);
+  }
+}
+
+function pickResult(i) {
+  const x = window.__RESULTS[i];
+  if (!x) return;
+  dest = { lat: parseFloat(x.lat), lng: parseFloat(x.lon) };
+  destName = (x.display_name || '').split(',').slice(0, 2).join(',');
+  $('results').innerHTML = '<div style="color:#0a5">已選擇：' + destName + '</div>';
+  $('btnRoute').disabled = false;
+  setStatus('目的地：' + destName + '，可點「① 計算路線」');
+}
+
+/* ================= 用我的位置作起點 ================= */
+function useMyLocation() {
+  if (!navigator.geolocation) { showErr('瀏覽器不支援定位'); return; }
+  setStatus('取得目前位置…');
+  navigator.geolocation.getCurrentPosition(function (pos) {
+    start = { lat: pos.coords.latitude, lng: pos.coords.longitude, name: '我的位置' };
+    $('startTxt').textContent = '我的位置（±' + Math.round(pos.coords.accuracy) + ' 米）';
+    if (startMarker) startMarker.setLatLng([start.lat, start.lng]);
+    map.setView([start.lat, start.lng], 17);
+    $('btnMyLoc').classList.add('on');
+    setStatus('起點已設為目前位置，可計算路線');
+  }, function (err) {
+    showErr('定位失敗：' + err.message + '（需 HTTPS 且允許定位權限）');
+  }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 });
+}
+
+/* ================= 算路（Valhalla） ================= */
+function decodePolyline6(str) {
+  let i = 0, lat = 0, lng = 0; const out = [];
+  while (i < str.length) {
+    let sh = 0, res = 0, b;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lat += (res & 1) ? ~(res >> 1) : (res >> 1);
+    sh = 0; res = 0;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lng += (res & 1) ? ~(res >> 1) : (res >> 1);
+    out.push([lat / 1e6, lng / 1e6]);
+  }
+  return out;
+}
+
+function densify(path, maxStep) {
+  maxStep = maxStep || 2;
+  if (!path || path.length < 2) return path || [];
+  const out = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1], b = path[i];
+    const d = distM({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] });
+    const n = Math.max(1, Math.ceil(d / maxStep));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+  }
+  return out;
+}
+
+async function planRoute() {
+  if (!dest) { showErr('請先選擇目的地'); return; }
+  setStatus('計算路線中…');
+  stopAll();
+  try {
+    const body = {
+      locations: [{ lat: start.lat, lon: start.lng }, { lat: dest.lat, lon: dest.lng }],
+      costing: 'pedestrian',
+      units: 'kilometers',
+      directions_options: { language: 'zh-TW', units: 'kilometers' }
+    };
+    const r = await fetch('https://valhalla1.openstreetmap.de/route', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    const trip = j.trip;
+    if (!trip || !trip.legs || !trip.legs[0].shape) throw new Error('未取得路線');
+
+    const legs = trip.legs;
+    let shape = [];
+    maneuvers = [];
+    let offset = 0;
+    legs.forEach(function (leg) {
+      const pts = decodePolyline6(leg.shape);
+      if (shape.length) pts.shift();
+      const base = shape.length;
+      shape = shape.concat(pts);
+      (leg.maneuvers || []).forEach(function (m) {
+        const gi = base + (m.begin_shape_index || 0);
+        const p = shape[Math.min(gi, shape.length - 1)];
+        if (p) {
+          maneuvers.push({
+            idx: gi, lat: p[0], lng: p[1],
+            instruction: zhInstruction(m),
+            origin: m.instruction || '',
+            type: m.type, dist: 0
+          });
+        }
+      });
+      offset += pts.length;
+    });
+    if (!shape.length) throw new Error('路線解析失敗');
+
+    routeShape = shape;
+    routeDense = densify(shape, 2);
+    // 重新計算每個轉向點的累計距離
+    maneuvers.forEach(function (m) { m.dist = routeDistTo(m.idx); });
+
+    drawRoute();
+    turnFired = {};
+    spokenArrive = false;
+    $('btnNav').disabled = false;
+    $('btnSim').disabled = false;
+    $('btnRoute').disabled = true;
+    const km = trip.summary.length;
+    const min = Math.round(trip.summary.time / 60);
+    setStatus('路線已算出：' + km.toFixed(2) + ' 公里，約 ' + min + ' 分鐘，可點「② 開始導航」');
+    log('轉向指令 ' + maneuvers.length + ' 條');
+    showTurnPreview();
+  } catch (e) {
+    showErr('算路失敗：' + e.message);
+  }
+}
+
+function routeDistTo(idx) {
+  let d = 0;
+  for (let i = 1; i <= idx && i < routeShape.length; i++) {
+    d += distM({ lat: routeShape[i - 1][0], lng: routeShape[i - 1][1] },
+               { lat: routeShape[i][0], lng: routeShape[i][1] });
+  }
+  return d;
+}
+
+function drawRoute() {
+  if (routeLine) map.removeLayer(routeLine);
+  routeLine = L.polyline(routeDense, { color: '#1973ba', weight: 6 }).addTo(map);
+  map.fitBounds(routeLine.getBounds(), { padding: [40, 40] });
+  if (destMarker) map.removeLayer(destMarker);
+  destMarker = L.circleMarker([dest.lat, dest.lng], { radius: 7, color: '#1973ba',
+    fillColor: '#1973ba', fillOpacity: .9 }).addTo(map).bindTooltip('終點：' + destName);
+  // 轉向點標記
+  maneuvers.forEach(function (m, i) {
+    if (i === 0) return;
+    L.circleMarker([m.lat, m.lng], { radius: 5, color: '#e60012', fillColor: '#fff', fillOpacity: 1 })
+      .addTo(map).bindTooltip(m.instruction || '轉向');
+  });
+}
+
+/* ================= 導航邏輯 ================= */
+function nearestOnRoute(pos) {
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < routeShape.length; i++) {
+    const d = distM(pos, { lat: routeShape[i][0], lng: routeShape[i][1] });
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return { idx: best, d: bestD };
+}
+
+function announceTurns(pos) {
+  const near = nearestOnRoute(pos);
+  for (let i = 1; i < maneuvers.length; i++) {
+    const m = maneuvers[i];
+    if (turnFired[i]) continue;
+    const d = distM(pos, { lat: m.lat, lng: m.lng });
+    if (d <= TURN_AHEAD) {
+      turnFired[i] = true;
+      const txt = m.instruction || '轉向';
+      speak('前方約' + Math.max(3, Math.round(d)) + '米，' + txt);
+      $('turn').textContent = '下一步：' + txt;
+    }
+  }
+  const dEnd = distM(pos, dest);
+  if (!spokenArrive && dEnd <= 20) {
+    spokenArrive = true;
+    speak('已到達目的地：' + (destName || '終點'));
+    $('turn').textContent = '已到達目的地';
+    setStatus('已到達目的地');
+  }
+  return near;
+}
+
+function showTurnPreview() {
+  if (maneuvers.length > 1) {
+    $('turn').textContent = '下一步：' + (maneuvers[1].instruction || '—') + '（約 ' + Math.round(maneuvers[1].dist) + ' 米後）';
+  }
+}
+
+/* 真實導航 */
+function startNav() {
+  if (!routeShape.length) { showErr('請先計算路線'); return; }
+  stopAll();
+  if (!navigator.geolocation) { showErr('瀏覽器不支援定位'); return; }
+  if (!walker) {
+    walker = L.circleMarker([start.lat, start.lng], { radius: 8, color: '#fff', weight: 2,
+      fillColor: '#e60012', fillOpacity: 1 }).addTo(map);
+  }
+  turnFired = {}; spokenArrive = false;
+  let offCount = 0;
+  setStatus('導航中…（保持頁面在前台）');
+  speak('開始導航，目的地' + (destName || '終點'));
+  navWatch = navigator.geolocation.watchPosition(function (pos) {
+    const p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    lastFix = p;
+    walker.setLatLng([p.lat, p.lng]);
+    map.panTo([p.lat, p.lng], { animate: true, duration: 0.3 });
+    const near = announceTurns(p);
+    const remain = Math.max(0, distM(p, dest));
+    setStatus('導航中｜精度 ±' + Math.round(pos.coords.accuracy) + ' 米｜距終點約 ' +
+      Math.round(remain) + ' 米｜偏離 ' + Math.round(near.d) + ' 米');
+    if (near.d > ITER_FENCE) {
+      offCount++;
+      if (offCount >= 3) {
+        offCount = 0;
+        log('偏離路線 ' + Math.round(near.d) + ' 米，重新規劃…');
+        start = p;
+        planRoute().then(function () { setStatus('已重新規劃路線，繼續導航'); });
+      }
+    } else {
+      offCount = 0;
+    }
+  }, function (err) {
+    showErr('定位失敗：' + err.message);
+  }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 });
+  $('btnStop').disabled = false;
+}
+
+/* 模擬行走（演示用） */
+function startSim() {
+  if (!routeDense.length) { showErr('請先計算路線'); return; }
+  stopAll();
+  turnFired = {}; spokenArrive = false;
+  if (!walker) {
+    walker = L.circleMarker([routeDense[0][0], routeDense[0][1]], { radius: 8, color: '#fff',
+      weight: 2, fillColor: '#e60012', fillOpacity: 1 }).addTo(map);
+  }
+  let idx = 0;
+  setStatus('模擬行走中…');
+  simTimer = setInterval(function () {
+    idx += 3;
+    if (idx >= routeDense.length - 1) {
+      stopSim(); speak('已到達目的地'); setStatus('到達目的地'); $('turn').textContent = '已到達目的地';
+      return;
+    }
+    const p = { lat: routeDense[idx][0], lng: routeDense[idx][1] };
+    walker.setLatLng([p.lat, p.lng]);
+    map.panTo([p.lat, p.lng], { animate: true, duration: 0.2 });
+    announceTurns(p);
+    setStatus('模擬中｜距終點約 ' + Math.round(distM(p, dest)) + ' 米');
+  }, 400);
+  $('btnStop').disabled = false;
+}
+
+function stopSim() { if (simTimer) { clearInterval(simTimer); simTimer = null; } }
+function stopAll() {
+  stopSim();
+  if (navWatch) { navigator.geolocation.clearWatch(navWatch); navWatch = null; }
+  $('btnStop').disabled = true;
+}
+
+/* ================= 手機面板收合 ================= */
+(function () {
+  var panel = $('panel'), fab = $('toggleFab'), col = $('btnCollapse');
+  if (!panel || !fab) return;
+  function hidePanel() { panel.style.display = 'none'; fab.style.display = 'block'; }
+  function showPanel() { panel.style.display = ''; fab.style.display = 'none'; }
+  if (col) col.onclick = function (e) { e.preventDefault(); hidePanel(); };
+  fab.onclick = function () { showPanel(); };
+})();
+
+/* ================= 綁定 ================= */
+$('btnSearch').onclick = searchPlace;
+$('destInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') searchPlace(); });
+$('btnMyLoc').onclick = useMyLocation;
+$('btnRoute').onclick = planRoute;
+$('btnNav').onclick = startNav;
+$('btnSim').onclick = startSim;
+$('btnStop').onclick = stopAll;
+
+initMap();
+</script>
+</body>
+</html>
