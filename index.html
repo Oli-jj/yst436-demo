@@ -38,22 +38,24 @@
     <button class="tab" onclick="show(2)">
       <span class="t-title">珠海 高德地圖版</span><span class="t-sub">拱北口岸 → 迎賓南路</span></button>
   </div>
-  <iframe id="frame" src="demo_maplibre.html"
+  <iframe id="frame" src="demo_maplibre.html?v=4"
           allow="geolocation; fullscreen; vibrate; autoplay" allowfullscreen></iframe>
   <div id="foot">打不開或卡住？直接用單頁：
-    <a href="demo_maplibre.html">3D 版</a>｜
-    <a href="demo_macau.html">衛星影像版</a>｜
-    <a href="demo.html">珠海高德版</a>
+    <a href="demo_maplibre.html?v=4">3D 版</a>｜
+    <a href="demo_macau.html?v=4">衛星影像版</a>｜
+    <a href="demo.html?v=4">珠海高德版</a>
   </div>
 </div>
 <script>
+  var VER = '?v=4';
   var FILES = ['demo_maplibre.html', 'demo_macau.html', 'demo.html'];
 
   function show(idx) {
     if (idx < 0 || idx >= FILES.length) idx = 0;
     var frame = document.getElementById('frame');
-    if (frame.getAttribute('src') !== FILES[idx]) {
-      frame.setAttribute('src', FILES[idx]);
+    var target = FILES[idx] + VER;
+    if (frame.getAttribute('src') !== target) {
+      frame.setAttribute('src', target);
     }
     var tabs = document.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
