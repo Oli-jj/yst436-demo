@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>澳門視障語音導航（矢量地圖 3D 版）</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.css"/>
+<style>
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #panel { position: fixed; top: 10px; left: 10px; z-index: 999; background: rgba(255,255,255,.96);
+    border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.25); padding: 12px 14px; width: 330px; font-size: 14px; }
+  #panel h3 { margin: 0 0 6px; font-size: 16px; }
+  #mode { font-size: 12px; color: #666; margin-bottom: 8px; line-height: 1.5; }
+  #panel button { margin: 4px 4px 4px 0; padding: 6px 10px; border: none; border-radius: 4px;
+    background: #1973ba; color: #fff; cursor: pointer; font-size: 13px; }
+  #panel button:disabled { background: #999; }
+  #panel button.speed, #panel button.style { background: #666; padding: 4px 8px; }
+  #panel button.speed.on, #panel button.style.on { background: #0a7d00; }
+  #status { margin-top: 8px; color: #b00; font-weight: bold; line-height: 1.5; font-size: 13px; }
+  #log { margin-top: 6px; max-height: 150px; overflow-y: auto; font-size: 12px; color: #555;
+    border-top: 1px solid #ddd; padding-top: 4px; white-space: pre-wrap; }
+  .evt { width: 26px; height: 26px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: bold;
+    display: flex; align-items: center; justify-content: center; border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .walker { width: 18px; height: 18px; border-radius: 50%; background: #e60012; border: 3px solid #fff;
+    box-shadow: 0 0 8px rgba(0,0,0,.6); }
+  .legend { margin-top: 6px; font-size: 11px; color: #666; line-height: 1.6; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h3>澳門視障語音導航（3D 矢量版）</h3>
+  <div id="mode">矢量地圖：OpenFreeMap（免費・免 Key・免申請）｜行人路網：Valhalla｜路況：OSM 實測</div>
+  <button id="btnInit">① 加載地圖並算路</button>
+  <button id="btnSim" disabled>② 模擬行走</button>
+  <button id="btnReal" disabled>③ 真實定位</button>
+  <button id="btnStop" disabled>停止</button>
+  <div style="margin-top:6px;font-size:12px;color:#666">速度：
+    <button class="speed" data-m="1">1×</button>
+    <button class="speed" data-m="2">2×</button>
+    <button class="speed on" data-m="4">4×</button>
+  </div>
+  <div style="margin-top:4px;font-size:12px;color:#666">底圖風格：
+    <button class="style on" data-s="liberty">Liberty</button>
+    <button class="style" data-s="bright">Bright</button>
+    <button class="style" data-s="positron">Positron</button>
+  </div>
+  <div class="legend">
+    <span class="dot" style="background:#ff8c00"></span>台階　
+    <span class="dot" style="background:#0a7d00"></span>巴士站　
+    <span class="dot" style="background:#e60012"></span>路口　
+    <span class="dot" style="background:#8e44ad"></span>模擬障礙
+  </div>
+  <div id="status">狀態：未初始化</div>
+  <div id="log"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.1/dist/maplibre-gl.js"></script>
+<script>
+/* ================= 配置 ================= */
+const START = [113.54040, 22.19755];   // 大三巴牌坊 [lng, lat]
+const END   = [113.53970, 22.19370];   // 議事亭前地
+const STYLE_BASE = 'https://tiles.openfreemap.org/styles/';
+
+/* 真實路況要素（OSM / Overpass 預先抓取，2026-12-03） */
+const REAL_EVENTS = [
+  { kind: 'steps',    name: '日頭圍（大三巴太陽里）台階', lng: 113.54005, lat: 22.19740, r: 25,
+    text: '前方約15米有台階，請放慢腳步，注意腳下。' },
+  { kind: 'steps',    name: '大關斜巷台階',               lng: 113.54039, lat: 22.19672, r: 20,
+    text: '前方約12米進入大關斜巷，有連續台階，請扶好扶手。' },
+  { kind: 'bus_stop', name: '營地大街巴士站',             lng: 113.53994, lat: 22.19514, r: 25,
+    text: '前方約10米為營地大街巴士站，請留意上落客，注意安全。' }
+];
+const SIM_EVENTS = [
+  { kind: 'obstacle', t: 0.42, name: '模擬：盲道被雜物佔用', r: 15,
+    text: '前方約10米有雜物佔用盲道，請向左側繞行。' }
+];
+const STYLE_MAP = {
+  steps:    { color: '#ff8c00', label: '台階' },
+  bus_stop: { color: '#0a7d00', label: '巴士站' },
+  junction: { color: '#e60012', label: '路口' },
+  obstacle: { color: '#8e44ad', label: '障礙' }
+};
+
+let map = null, walker = null, events = [], routeCoords = [], spoken = new Set();
+let simTimer = null, watchId = null, t0 = 0, speedMul = 4, routeReady = false;
+
+const $ = id => document.getElementById(id);
+const elapsed = () => ((performance.now() - t0) / 1000).toFixed(1);
+function setStatus(s) { $('status').textContent = '狀態：' + s; }
+function log(s) { $('log').textContent += '[' + elapsed() + 's] ' + s + '\n'; $('log').scrollTop = 1e9; }
+function showErr(s) { log('錯誤：' + s); setStatus('出錯：' + s); }
+window.onerror = (m, src, l, c) => showErr(m + ' @' + l + ':' + c);
+
+/* ================= 距離 ================= */
+function distMeters(a, b) {   // a,b = [lng, lat]
+  const R = 6371000, dLat = (b[1]-a[1])*Math.PI/180, dLng = (b[0]-a[0])*Math.PI/180;
+  const s = Math.sin(dLat/2)**2 + Math.cos(a[1]*Math.PI/180)*Math.cos(b[1]*Math.PI/180)*Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+function densify(path, maxStep = 2) {
+  if (!path || path.length < 2) return path || [];
+  const out = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i-1], b = path[i];
+    const n = Math.max(1, Math.ceil(distMeters(a, b) / maxStep));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      out.push([a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t]);
+    }
+  }
+  return out;
+}
+function decodePolyline6(str) {
+  let i = 0, lat = 0, lng = 0; const out = [];
+  while (i < str.length) {
+    let sh = 0, res = 0, b;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lat += (res & 1) ? ~(res >> 1) : (res >> 1);
+    sh = 0; res = 0;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lng += (res & 1) ? ~(res >> 1) : (res >> 1);
+    out.push([lng / 1e6, lat / 1e6]);       // MapLibre 用 [lng, lat]
+  }
+  return out;
+}
+
+/* ================= TTS ================= */
+function speak(text) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 0.9;
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.startsWith('zh'));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) { log('TTS 失敗：' + e); }
+  log('▶ 播報：' + text);
+}
+
+/* ================= 事件觸發 ================= */
+function checkEvents(pos) {   // pos = [lng, lat]
+  let nearest = Infinity, nextName = '—';
+  events.forEach(ev => {
+    const d = distMeters(pos, ev.pos);
+    if (d < nearest) { nearest = d; nextName = ev.label; }
+    if (!spoken.has(ev.key) && d <= ev.r) { spoken.add(ev.key); speak(ev.text); }
+  });
+  return { d: nearest, name: nextName };
+}
+
+/* ================= 初始化 ================= */
+function initMap() {
+  t0 = performance.now();
+  setStatus('加載 3D 矢量地圖…');
+  log('開始（澳門 大三巴 → 議事亭前地）');
+
+  map = new maplibregl.Map({
+    container: 'map',
+    style: STYLE_BASE + 'liberty',
+    center: [113.5400, 22.1955],
+    zoom: 17,
+    pitch: 50,
+    bearing: -20,
+    attributionControl: true
+  });
+  map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+  map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+
+  map.on('load', () => {
+    log('矢量地圖就緒（OpenFreeMap Liberty）');
+    planRoute();
+  });
+  map.on('error', e => {
+    const msg = (e && e.error && e.error.message) || '地圖資源加載失敗';
+    log('地圖事件：' + msg);
+  });
+}
+
+/* ================= 算路 ================= */
+async function planRoute() {
+  try {
+    log('請求 Valhalla 行人路線…');
+    const r = await fetch('https://valhalla1.openstreetmap.de/route', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locations: [{ lat: START[1], lon: START[0] }, { lat: END[1], lon: END[0] }],
+        costing: 'pedestrian', units: 'kilometers'
+      })
+    });
+    const j = await r.json();
+    if (!j.trip || !j.trip.legs || !j.trip.legs[0].shape) throw new Error('無返回路線');
+    routeCoords = densify(decodePolyline6(j.trip.legs[0].shape), 2);
+    log('算路成功：' + Math.round(j.trip.summary.length * 1000) + ' 米，步行約 ' +
+        Math.round(j.trip.summary.time / 60) + ' 分鐘');
+  } catch (e) {
+    log('Valhalla 失敗（' + e.message + '），改用直線兜底');
+    routeCoords = densify([START, END].map(p => p), 2);
+  }
+
+  drawRoute();
+  buildEvents();
+
+  $('btnSim').disabled = false; $('btnReal').disabled = false;
+  routeReady = true;
+  const len = routeCoords.reduce((s, p, i) => i ? s + distMeters(routeCoords[i-1], p) : 0, 0);
+  setStatus('就緒：路線約 ' + Math.round(len) + ' 米，標註 ' + events.length + ' 個路況要素，可點 ②');
+  log('路況要素：' + events.map(e => e.label).join('、'));
+}
+
+function drawRoute() {
+  if (map.getSource('route')) { map.getSource('route').setData(featureLine(routeCoords)); return; }
+  map.addSource('route', { type: 'geojson', data: featureLine(routeCoords) });
+  map.addLayer({ id: 'route-line', type: 'line', source: 'route',
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': '#1973ba', 'line-width': 7, 'line-opacity': 0.9 } });
+  map.addLayer({ id: 'route-halo', type: 'line', source: 'route',
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': '#ffffff', 'line-width': 11, 'line-opacity': 0.5 } }, 'route-line');
+
+  const b = new maplibregl.LngLatBounds();
+  routeCoords.forEach(c => b.extend(c));
+  map.fitBounds(b, { padding: 60, pitch: 50, bearing: -20, duration: 800 });
+}
+function featureLine(coords) {
+  return { type: 'Feature', geometry: { type: 'LineString', coordinates: coords }, properties: {} };
+}
+
+/* ================= 生成路況事件 ================= */
+function buildEvents() {
+  events = [];
+
+  REAL_EVENTS.forEach((def, i) => {
+    const st = STYLE_MAP[def.kind];
+    events.push({ key: 'real' + i, label: st.label, pos: [def.lng, def.lat],
+      r: def.r, text: def.text, color: st.color, real: true, name: def.name });
+  });
+
+  const idx = findSharpestTurn();
+  if (idx > 0) {
+    const st = STYLE_MAP.junction;
+    events.push({ key: 'junction', label: st.label, pos: routeCoords[idx], r: 20,
+      text: '前方約20米到達路口，請減速，準備向右轉。', color: st.color, real: true, name: '路口（路線幾何推導）' });
+  }
+
+  SIM_EVENTS.forEach((def, i) => {
+    const st = STYLE_MAP[def.kind];
+    const p = routeCoords[Math.min(routeCoords.length - 1, Math.floor(routeCoords.length * def.t))];
+    events.push({ key: 'sim' + i, label: st.label, pos: p, r: def.r,
+      text: def.text, color: st.color, real: false, name: def.name });
+  });
+
+  events.forEach(ev => {
+    const el = document.createElement('div');
+    el.className = 'evt';
+    el.style.background = ev.color;
+    el.textContent = ev.label.slice(0, 1);
+    el.title = (ev.real ? '【真實數據】' : '【模擬】') + ev.name;
+    new maplibregl.Marker({ element: el })
+      .setLngLat(ev.pos)
+      .setPopup(new maplibregl.Popup({ offset: 16 })
+        .setHTML('<b>' + (ev.real ? '真實數據' : '模擬事件') + '</b><br>' + ev.label + '<br>' + ev.text))
+      .addTo(map);
+  });
+}
+
+function findSharpestTurn() {
+  let total = 0;
+  for (let i = 1; i < routeCoords.length; i++) total += distMeters(routeCoords[i-1], routeCoords[i]);
+  let best = -1, bestAngle = 0, acc = 0;
+  for (let i = 1; i < routeCoords.length - 1; i++) {
+    acc += distMeters(routeCoords[i-1], routeCoords[i]);
+    if (acc < 40 || acc > 0.92 * total) continue;
+    const a1 = Math.atan2(routeCoords[i][0]-routeCoords[i-1][0], routeCoords[i][1]-routeCoords[i-1][1]);
+    const a2 = Math.atan2(routeCoords[i+1][0]-routeCoords[i][0], routeCoords[i+1][1]-routeCoords[i][1]);
+    let d = Math.abs(a2 - a1); if (d > Math.PI) d = 2*Math.PI - d;
+    if (d > bestAngle) { bestAngle = d; best = i; }
+  }
+  return best;
+}
+
+/* ================= 模擬行走 ================= */
+function startSim() {
+  if (!routeCoords.length) return;
+  stopAll(); spoken.clear();
+  if (walker) walker.remove();
+  const el = document.createElement('div');
+  el.className = 'walker';
+  walker = new maplibregl.Marker({ element: el }).setLngLat(routeCoords[0]).addTo(map);
+  let idx = 0;
+  setStatus('模擬行走中…'); log('開始模擬行走（' + speedMul + '× 速度）');
+  simTimer = setInterval(() => {
+    idx += (1.4 * speedMul * 0.2) / 2;
+    if (idx >= routeCoords.length - 1) {
+      stopSim(); speak('已到達目的地，導航結束。'); setStatus('到達目的地'); return;
+    }
+    const p = routeCoords[Math.floor(idx)];
+    walker.setLngLat(p);
+    map.easeTo({ center: p, duration: 180, pitch: 50, bearing: map.getBearing() });
+    const near = checkEvents(p);
+    setStatus('步行中｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, 200);
+  $('btnStop').disabled = false;
+}
+function stopSim() { if (simTimer) { clearInterval(simTimer); simTimer = null; } }
+
+/* ================= 真實定位 ================= */
+function startReal() {
+  stopAll(); spoken.clear();
+  if (!navigator.geolocation) { showErr('瀏覽器不支援定位'); return; }
+  if (walker) walker.remove();
+  const el = document.createElement('div');
+  el.className = 'walker';
+  el.style.background = '#0a7d00';
+  walker = new maplibregl.Marker({ element: el }).setLngLat([113.5400, 22.1955]).addTo(map);
+  setStatus('等待定位…（需 https 或 localhost）');
+  watchId = navigator.geolocation.watchPosition(pos => {
+    const p = [pos.coords.longitude, pos.coords.latitude];
+    walker.setLngLat(p);
+    map.easeTo({ center: p, duration: 300 });
+    const near = checkEvents(p);
+    setStatus('精度 ±' + Math.round(pos.coords.accuracy) + ' 米｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, err => showErr('定位失敗：' + err.message),
+     { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 });
+  $('btnStop').disabled = false;
+}
+function stopAll() {
+  stopSim();
+  if (watchId) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  $('btnStop').disabled = true;
+}
+
+/* ================= 綁定 ================= */
+$('btnInit').onclick = initMap;
+$('btnSim').onclick = startSim;
+$('btnReal').onclick = startReal;
+$('btnStop').onclick = stopAll;
+
+document.querySelectorAll('button.speed').forEach(b => {
+  b.onclick = () => {
+    speedMul = Number(b.dataset.m);
+    document.querySelectorAll('button.speed').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+  };
+});
+document.querySelectorAll('button.style').forEach(b => {
+  b.onclick = () => {
+    if (!map) return;
+    document.querySelectorAll('button.style').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+    const styleUrl = STYLE_BASE + b.dataset.s;
+    map.setStyle(styleUrl);
+    map.once('styledata', () => { log('底圖風格切換：' + b.dataset.s); drawRoute(); });
+  };
+});
+</script>
+</body>
+</html>
