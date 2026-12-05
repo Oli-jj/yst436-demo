@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>珠海拱北 視障語音導航原型（高德地圖・真實路況）</title>
+<style>
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", sans-serif; }
+  #panel { position: fixed; top: 10px; left: 10px; z-index: 999; background: rgba(255,255,255,.96);
+    border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.25); padding: 12px 14px; width: 340px; font-size: 14px; }
+  #panel h3 { margin: 0 0 6px; font-size: 16px; }
+  #mode { font-size: 12px; color: #666; margin-bottom: 8px; line-height: 1.5; }
+  #panel button { margin: 4px 4px 4px 0; padding: 6px 10px; border: none; border-radius: 4px;
+    background: #1973ba; color: #fff; cursor: pointer; font-size: 13px; }
+  #panel button:disabled { background: #999; }
+  #panel button.speed { background: #666; padding: 4px 8px; }
+  #panel button.speed.on { background: #0a7d00; }
+  #status { margin-top: 8px; color: #b00; font-weight: bold; line-height: 1.5; font-size: 13px; }
+  #log { margin-top: 6px; max-height: 160px; overflow-y: auto; font-size: 12px; color: #555;
+    border-top: 1px solid #ddd; padding-top: 4px; white-space: pre-wrap; }
+  #map { width: 100%; height: 100%; }
+  #err { position: fixed; bottom: 12px; right: 12px; max-width: 520px; background: #ffecec; color: #900;
+    border: 1px solid #e00; border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; z-index: 1000; }
+  .evt { width: 26px; height: 26px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: bold;
+    display: flex; align-items: center; justify-content: center; border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,.45); }
+  .walker { width: 18px; height: 18px; border-radius: 50%; background: #e60012; border: 3px solid #fff;
+    box-shadow: 0 0 8px rgba(0,0,0,.5); }
+  .legend { margin-top: 6px; font-size: 11px; color: #666; line-height: 1.6; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h3>珠海拱北 視障語音導航</h3>
+  <div id="mode">底圖：高德地圖（GCJ-02）｜路線：Valhalla 行人路網｜路況要素：OSM 實測數據（已轉換 GCJ-02）</div>
+  <button id="btnInit">① 加載高德地圖並算路</button>
+  <button id="btnSim" disabled>② 模擬行走</button>
+  <button id="btnReal" disabled>③ 真實定位</button>
+  <button id="btnStop" disabled>停止</button>
+  <div style="margin-top:6px;font-size:12px;color:#666">步行速度：
+    <button class="speed" data-m="1">1×</button>
+    <button class="speed" data-m="2">2×</button>
+    <button class="speed on" data-m="4">4×</button>
+  </div>
+  <div class="legend">
+    <span class="dot" style="background:#ff8c00"></span>台階　
+    <span class="dot" style="background:#0a7d00"></span>巴士站　
+    <span class="dot" style="background:#e60012"></span>路口　
+    <span class="dot" style="background:#0055aa"></span>斑馬線　
+    <span class="dot" style="background:#8e44ad"></span>模擬障礙
+  </div>
+  <div id="status">狀態：未初始化</div>
+  <div id="log"></div>
+</div>
+<div id="map"></div>
+<div id="err"></div>
+
+<script>
+/* ================= 配置 ================= */
+const AMAP_JS_KEY  = '811eb43646508354927bed7e975307ed'; // Web端(JS API)：畫地圖
+const AMAP_WEB_KEY = '';                                  // Web服務：可選，算路用；留空則用 Valhalla
+
+/* 起終點：WGS-84（GPS/北斗原始坐標），顯示時轉 GCJ-02 上高德地圖 */
+const START_WGS = [113.5495, 22.2195];   // 珠海 拱北口岸廣場
+const END_WGS   = [113.5525, 22.2225];   // 珠海 迎賓南路
+
+/* 真實路況要素：OSM / Overpass 預先抓取（2026-12-05），WGS-84 坐標 */
+const REAL_EVENTS = [
+  { kind: 'bus_stop', name: '拱北口岸巴士站',     lng: 113.5488497, lat: 22.2196795, r: 25,
+    text: '前方約10米為拱北口岸巴士站，請留意上落客，注意安全。' },
+  { kind: 'crossing', name: '斑馬線（口岸東側）',   lng: 113.5497988, lat: 22.2200885, r: 18,
+    text: '前方約15米為斑馬線，請確認車輛已停下，再行通過。' },
+  { kind: 'crossing', name: '斑馬線（迎賓南路口）', lng: 113.5504422, lat: 22.2201038, r: 18,
+    text: '前方約15米為斑馬線，請確認車輛已停下，再行通過。' },
+  { kind: 'steps',    name: '台階',               lng: 113.5505646, lat: 22.2199622, r: 15,
+    text: '前方約12米有台階，請放慢腳步，注意腳下。' },
+  { kind: 'crossing', name: '斑馬線（迎賓南路中段）', lng: 113.5512488, lat: 22.2203022, r: 18,
+    text: '前方約15米為斑馬線，請確認車輛已停下，再行通過。' }
+];
+
+/* 模擬障礙：OSM 無此類數據，作演示用 */
+const SIM_EVENTS = [
+  { kind: 'obstacle', t: 0.72, name: '模擬：盲道被雜物佔用', r: 15,
+    text: '前方約10米有雜物佔用盲道，請向左側繞行。' }
+];
+
+const STYLE_MAP = {
+  steps:    { color: '#ff8c00', label: '台階' },
+  bus_stop: { color: '#0a7d00', label: '巴士站' },
+  junction: { color: '#e60012', label: '路口' },
+  crossing: { color: '#0055aa', label: '斑馬線' },
+  obstacle: { color: '#8e44ad', label: '障礙' }
+};
+
+/* ================= 狀態 ================= */
+let map = null, walker = null, events = [], routeGCJ = [], overlays = [];
+let simTimer = null, watchId = null, t0 = 0, speedMul = 4;
+
+const $ = id => document.getElementById(id);
+const elapsed = () => ((performance.now() - t0) / 1000).toFixed(1);
+function setStatus(s) { $('status').textContent = '狀態：' + s; }
+function log(s) { $('log').textContent += '[' + elapsed() + 's] ' + s + '\n'; $('log').scrollTop = 1e9; }
+function showErr(s) { $('err').style.display = 'block'; $('err').textContent = '⚠ ' + s; log('錯誤：' + s); }
+window.onerror = (m, src, l, c) => showErr(m + ' @' + l + ':' + c);
+
+/* ================= WGS-84 → GCJ-02（上高德地圖必須轉換） ================= */
+function wgs84ToGcj02(lng, lat) {
+  const a = 6378245.0, ee = 0.00669342162296594323;
+  const out = (l, t) => l < 72.004 || l > 137.8347 || t < 0.8293 || t > 55.8271;
+  const tfLat = (x, y) => {
+    let r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
+    r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
+    r += (20*Math.sin(y*Math.PI) + 40*Math.sin(y/3*Math.PI)) * 2/3;
+    r += (160*Math.sin(y/12*Math.PI) + 320*Math.sin(y*Math.PI/30)) * 2/3;
+    return r;
+  };
+  const tfLng = (x, y) => {
+    let r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
+    r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
+    r += (20*Math.sin(x*Math.PI) + 40*Math.sin(x/3*Math.PI)) * 2/3;
+    r += (150*Math.sin(x/12*Math.PI) + 300*Math.sin(x/30*Math.PI)) * 2/3;
+    return r;
+  };
+  if (out(lng, lat)) return [lng, lat];
+  let dLat = tfLat(lng - 105, lat - 35), dLng = tfLng(lng - 105, lat - 35);
+  const radLat = lat / 180 * Math.PI;
+  let m = Math.sin(radLat); m = 1 - ee * m * m;
+  const sm = Math.sqrt(m);
+  dLat = (dLat * 180) / ((a * (1 - ee)) / (m * sm) * Math.PI);
+  dLng = (dLng * 180) / (a / sm * Math.cos(radLat) * Math.PI);
+  return [lng + dLng, lat + dLat];
+}
+
+/* ================= 距離 / 加密 / 解碼 ================= */
+function distMeters(a, b) {   // [lng, lat]
+  const R = 6371000, dLat = (b[1]-a[1])*Math.PI/180, dLng = (b[0]-a[0])*Math.PI/180;
+  const s = Math.sin(dLat/2)**2 + Math.cos(a[1]*Math.PI/180)*Math.cos(b[1]*Math.PI/180)*Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+function densify(path, maxStep = 2) {
+  if (!path || path.length < 2) return path || [];
+  const out = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i-1], b = path[i];
+    const n = Math.max(1, Math.ceil(distMeters(a, b) / maxStep));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      out.push([a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t]);
+    }
+  }
+  return out;
+}
+function decodePolyline6(str) {
+  let i = 0, lat = 0, lng = 0; const out = [];
+  while (i < str.length) {
+    let sh = 0, res = 0, b;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lat += (res & 1) ? ~(res >> 1) : (res >> 1);
+    sh = 0; res = 0;
+    do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+    lng += (res & 1) ? ~(res >> 1) : (res >> 1);
+    out.push([lng / 1e6, lat / 1e6]);
+  }
+  return out;
+}
+
+/* ================= TTS ================= */
+function speak(text) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 0.9;
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.startsWith('zh'));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) { log('TTS 失敗：' + e); }
+  log('▶ 播報：' + text);
+}
+
+/* ================= 事件觸發 ================= */
+function checkEvents(pos) {
+  let nearest = Infinity, nextName = '—';
+  events.forEach(ev => {
+    const d = distMeters(pos, ev.pos);
+    if (d < nearest) { nearest = d; nextName = ev.label; }
+    if (!spoken.has(ev.key) && d <= ev.r) { spoken.add(ev.key); speak(ev.text); }
+  });
+  return { d: nearest, name: nextName };
+}
+let spoken = new Set();
+
+/* ================= 加載高德 SDK ================= */
+function loadScript(src, ok, bad) {
+  const s = document.createElement('script');
+  s.src = src; s.onload = ok; s.onerror = () => bad && bad();
+  document.head.appendChild(s);
+}
+
+function initMap() {
+  t0 = performance.now();
+  setStatus('加載高德地圖 SDK…');
+  log('開始（珠海拱北 → 迎賓南路）');
+  loadScript('https://webapi.amap.com/maps?v=1.4.15&key=' + AMAP_JS_KEY,
+    () => { log('高德 SDK 就緒'); buildMap(); },
+    () => showErr('高德地圖腳本加載失敗：網絡被攔截或 Key 無效'));
+}
+
+async function buildMap() {
+  const gcjStart = wgs84ToGcj02(START_WGS[0], START_WGS[1]);
+  const gcjEnd   = wgs84ToGcj02(END_WGS[0], END_WGS[1]);
+
+  try {
+    map = new AMap.Map('map', { zoom: 17, center: gcjStart, resizeEnable: true });
+    map.on('complete', () => log('地圖渲染完成'));
+    new AMap.Marker({ map, position: gcjStart, content: '<div style="background:#0a7d00;color:#fff;padding:2px 6px;border-radius:10px;font-size:12px">起點</div>', offset: new AMap.Pixel(-16, -12) });
+    new AMap.Marker({ map, position: gcjEnd,   content: '<div style="background:#1973ba;color:#fff;padding:2px 6px;border-radius:10px;font-size:12px">終點</div>', offset: new AMap.Pixel(-16, -12) });
+  } catch (e) { showErr('創建地圖失敗：' + e.message); return; }
+
+  const path = await planRoute(gcjStart, gcjEnd);
+  if (!path || path.length < 2) { showErr('未取得可用路線'); return; }
+
+  routeGCJ = densify(path, 2);
+  const polyline = new AMap.Polyline({ map, path: routeGCJ, strokeColor: '#1973ba', strokeWeight: 6, lineJoin: 'round' });
+  map.setFitView([polyline]);
+
+  buildEvents();
+  $('btnSim').disabled = false; $('btnReal').disabled = false;
+  const len = routeGCJ.reduce((s, p, i) => i ? s + distMeters(routeGCJ[i-1], p) : 0, 0);
+  setStatus('就緒：路線約 ' + Math.round(len) + ' 米，標註 ' + events.length + ' 個路況要素，可點 ②');
+  log('路況要素：' + events.map(e => e.label).join('、'));
+}
+
+/* ================= 算路：優先高德 Web 服務，否則 Valhalla ================= */
+async function planRoute(gcjStart, gcjEnd) {
+  if (AMAP_WEB_KEY) {
+    try {
+      log('調用高德 Web 服務算路…');
+      const u = 'https://restapi.amap.com/v3/direction/walking?origin=' +
+        gcjStart.join(',') + '&destination=' + gcjEnd.join(',') + '&key=' + AMAP_WEB_KEY;
+      const j = await (await fetch(u)).json();
+      if (j.status === '1' && j.route && j.route.paths && j.route.paths.length) {
+        const p0 = j.route.paths[0], out = [];
+        p0.steps.forEach(st => (st.polyline || '').split(';').forEach(s => {
+          const [lng, lat] = s.split(',').map(Number); if (lng && lat) out.push([lng, lat]);
+        }));
+        log('高德算路成功：' + Math.round(p0.distance) + ' 米');
+        return out;   // 高德返回即 GCJ-02
+      }
+      log('高德算路失敗：' + j.info + '，改用備用路由');
+    } catch (e) { log('高德算路異常：' + e.message + '，改用備用路由'); }
+  } else {
+    log('未配置 Web 服務 Key，使用 Valhalla 行人路由（WGS-84 → GCJ-02）');
+  }
+
+  try {
+    const r = await fetch('https://valhalla1.openstreetmap.de/route', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locations: [{ lat: START_WGS[1], lon: START_WGS[0] }, { lat: END_WGS[1], lon: END_WGS[0] }],
+        costing: 'pedestrian', units: 'kilometers'
+      })
+    });
+    const j = await r.json();
+    if (j.trip && j.trip.legs && j.trip.legs[0].shape) {
+      const wgs = decodePolyline6(j.trip.legs[0].shape);
+      log('Valhalla 算路成功：' + Math.round(j.trip.summary.length * 1000) + ' 米（已轉 GCJ-02）');
+      return wgs.map(p => wgs84ToGcj02(p[0], p[1]));
+    }
+  } catch (e) { log('Valhalla 失敗：' + e.message); }
+
+  log('使用直線兜底');
+  return densify([gcjStart, gcjEnd], 2);
+}
+
+/* ================= 路況事件 ================= */
+function buildEvents() {
+  events = [];
+
+  REAL_EVENTS.forEach((def, i) => {
+    const st = STYLE_MAP[def.kind];
+    const gcj = wgs84ToGcj02(def.lng, def.lat);   // OSM(WGS-84) → 高德(GCJ-02)
+    events.push({ key: 'real' + i, label: st.label, name: def.name, pos: gcj,
+      r: def.r, text: def.text, color: st.color, real: true });
+  });
+
+  const idx = findSharpestTurn();
+  if (idx > 0) {
+    const st = STYLE_MAP.junction;
+    events.push({ key: 'junction', label: st.label, name: '路口（路線幾何推導）', pos: routeGCJ[idx], r: 20,
+      text: '前方約20米到達路口，請減速，準備向右轉。', color: st.color, real: true });
+  }
+
+  SIM_EVENTS.forEach((def, i) => {
+    const st = STYLE_MAP[def.kind];
+    const p = routeGCJ[Math.min(routeGCJ.length - 1, Math.floor(routeGCJ.length * def.t))];
+    events.push({ key: 'sim' + i, label: st.label, name: def.name, pos: p, r: def.r,
+      text: def.text, color: st.color, real: false });
+  });
+
+  events.forEach(ev => {
+    const content = `<div class="evt" style="background:${ev.color}" title="${ev.name}">${ev.label.slice(0,1)}</div>`;
+    const m = new AMap.Marker({ map, position: ev.pos, content,
+      offset: new AMap.Pixel(-13, -13), title: ev.name });
+    const c = new AMap.Circle({ map, center: ev.pos, radius: ev.r,
+      strokeColor: ev.color, strokeWeight: 2, fillColor: ev.color, fillOpacity: 0.12 });
+    overlays.push(m, c);
+  });
+}
+
+function findSharpestTurn() {
+  let total = 0;
+  for (let i = 1; i < routeGCJ.length; i++) total += distMeters(routeGCJ[i-1], routeGCJ[i]);
+  let best = -1, bestAngle = 0, acc = 0;
+  for (let i = 1; i < routeGCJ.length - 1; i++) {
+    acc += distMeters(routeGCJ[i-1], routeGCJ[i]);
+    if (acc < 40 || acc > 0.92 * total) continue;
+    const a1 = Math.atan2(routeGCJ[i][0]-routeGCJ[i-1][0], routeGCJ[i][1]-routeGCJ[i-1][1]);
+    const a2 = Math.atan2(routeGCJ[i+1][0]-routeGCJ[i][0], routeGCJ[i+1][1]-routeGCJ[i][1]);
+    let d = Math.abs(a2 - a1); if (d > Math.PI) d = 2*Math.PI - d;
+    if (d > bestAngle) { bestAngle = d; best = i; }
+  }
+  return best;
+}
+
+/* ================= 模擬行走 ================= */
+function startSim() {
+  if (!routeGCJ.length) return;
+  stopAll(); spoken.clear();
+  if (walker) walker.setMap(null);
+  walker = new AMap.Marker({ map, position: routeGCJ[0],
+    content: '<div class="walker"></div>', offset: new AMap.Pixel(-12, -12) });
+  let idx = 0;
+  setStatus('模擬行走中…'); log('開始模擬行走（' + speedMul + '× 速度）');
+  simTimer = setInterval(() => {
+    idx += (1.4 * speedMul * 0.2) / 2;
+    if (idx >= routeGCJ.length - 1) {
+      stopSim(); speak('已到達目的地，導航結束。'); setStatus('到達目的地'); return;
+    }
+    const p = routeGCJ[Math.floor(idx)];
+    walker.setPosition(p);
+    map.setCenter(p);                      // 視角跟隨
+    const near = checkEvents(p);
+    setStatus('步行中｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, 200);
+  $('btnStop').disabled = false;
+}
+function stopSim() { if (simTimer) { clearInterval(simTimer); simTimer = null; } }
+
+/* ================= 真實定位 ================= */
+function startReal() {
+  stopAll(); spoken.clear();
+  if (!navigator.geolocation) { showErr('瀏覽器不支援定位'); return; }
+  if (walker) walker.setMap(null);
+  walker = new AMap.Marker({ map, position: wgs84ToGcj02(START_WGS[0], START_WGS[1]),
+    content: '<div class="walker" style="background:#0a7d00"></div>', offset: new AMap.Pixel(-12, -12) });
+  setStatus('等待定位…（需 https 或 localhost）');
+  watchId = navigator.geolocation.watchPosition(pos => {
+    const gcj = wgs84ToGcj02(pos.coords.longitude, pos.coords.latitude);  // GPS(WGS-84) → GCJ-02
+    walker.setPosition(gcj);
+    map.setCenter(gcj);
+    const near = checkEvents(gcj);
+    setStatus('精度 ±' + Math.round(pos.coords.accuracy) + ' 米｜下一要素：' + near.name + '　' + Math.round(near.d) + ' 米');
+  }, err => showErr('定位失敗：' + err.message),
+     { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 });
+  $('btnStop').disabled = false;
+}
+
+function stopAll() {
+  stopSim();
+  if (watchId) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  $('btnStop').disabled = true;
+}
+
+/* ================= 綁定 ================= */
+$('btnInit').onclick = initMap;
+$('btnSim').onclick = startSim;
+$('btnReal').onclick = startReal;
+$('btnStop').onclick = stopAll;
+document.querySelectorAll('button.speed').forEach(b => {
+  b.onclick = () => {
+    speedMul = Number(b.dataset.m);
+    document.querySelectorAll('button.speed').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+  };
+});
+
+/* ===== 自動演示模式：demo.html?auto=1 或 ?auto=2 ===== */
+const AUTO_SCREENSHOT = new URLSearchParams(location.search).get('auto');
+if (AUTO_SCREENSHOT) {
+  setTimeout(initMap, 300);
+  if (AUTO_SCREENSHOT === '2') {
+    const iv2 = setInterval(() => {
+      if (routeGCJ && routeGCJ.length > 10) { clearInterval(iv2); startSim(); }
+    }, 600);
+  }
+}
+</script>
+</body>
+</html>
